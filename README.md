@@ -17,7 +17,9 @@ the source code refer to that spec.
 | Relay server | `server/` | `dcypher-server` |
 | Desktop GUI (Qt 6 Widgets, Section 9) | `gui/` | `dcypher-gui` |
 | Terminal client for the desktop and the companion | `client/` | `dcypher` |
-| Test pad writer (not a pad generator) | `tools/` | `dcypher-mkpad` |
+| Test pad writer (not a pad generator), with a basic ChaCha20 PRNG option | `tools/` | `dcypher-mkpad` |
+| Pad checker: format (4.2, 4.3) and statistical tests | `tools/` | `dcypher-padcheck` |
+| Headless test client for multi-machine tests (JSON-lines log) | `tools/` | `dcypher-bot` |
 | Tests (Section 10.1) | `tests/` | `dcypher-tests` |
 | GUI smoke test | `gui/smoke_test.cpp` | `dcypher-gui-smoke` |
 
@@ -40,7 +42,7 @@ CMake prints a warning.
 ## Test
 
 ```sh
-build/dcypher-tests                # all 52 tests, about 1 minute
+build/dcypher-tests                # all 53 tests, about 1 minute
 build/dcypher-tests tamper         # tests whose name contains "tamper"
 build/dcypher-tests "" 0/4         # shard 0 of 4, to run shards in parallel
 DCYPHER_TEST_SWTPM=/usr/bin/swtpm build/dcypher-tests tpm   # TPM sealer with a software TPM
@@ -67,6 +69,52 @@ Shredding | `shredded_chunk_cannot_be_decrypted`, `chunk_key_is_deleted_when_the
 Memory | `process_is_hardened` (partial: see below)
 Parsers | `header_rejects_bad_input`, `payload_fuzz`, `delivery_fuzz`, `net_server_survives_garbage` (random mutation, not coverage-guided)
 Independent security review | not done
+
+## Multi-machine test (2026-11-28)
+
+Three ThinkCentres (Ubuntu 24.04, NVMe) ran `dcypher-bot` against one relay server on the LAN. Each
+pair had its own 100 MiB pad from `dcypher-mkpad --prng` (12,651 slots per direction). The profiles
+used passphrase key storage, because the test user is not in the `tss` group. The runner and the log
+analyzer are in `tools/fieldtest/`.
+
+Pad checks (`dcypher-padcheck`): all 6 files passed. Format, chunk table, pad hash, layout, unique
+tags and MAC keys, identical copies, no shared chunks between pads, and 7 statistical tests. As
+negative controls, a weak LCG, a 0.2% bias, a reused seed and a 1-byte corruption all failed as
+they should. On the ThinkCentres, an imported (bound) file matched the raw pad in 0.39% of its
+bytes, which is chance level, and another machine rejected it.
+
+| Scenario | Result |
+|---|---|
+| Steady, 1 message per 2 s on each of 6 directions, 2 min | 360/360 delivered, intact, in order; 75–100 ms median, max 221 ms |
+| 4,000-byte messages | 120/120; same delay (envelopes are fixed size); 4,001 bytes refused before any pad use |
+| Burst: 100 to each peer from all 3 at once (600) | 600/600 intact, but the last arrived after about 4 min |
+| Recipient offline 90 s (60 messages waiting) | All 60 arrived within 3.6 s after login |
+| 80 messages to an offline recipient (window is 64) | 64 waited at the server; 16 were refused and retried; all 80 arrived within 10 s after login |
+
+Limits found:
+
+- **Server storage is the throughput limit.** The server's SQLite uses full fsync and a delete-mode
+  journal: about 20 fsyncs per envelope. On a disk with 28 ms per fsync, the server handled about 2
+  envelopes/s, and delays grew to more than 60 s. With its database on tmpfs, it handled the same
+  load in 100 ms. The unit tests skip fsync, so they cannot show this. Possible fixes: WAL mode,
+  or one transaction for each poll cycle.
+- **A burst is slow because of the client retry policy.** The server allows 60 sends in a burst,
+  then 5 per second. The client sends its whole outbox at once and treats a rate-limit refusal like a
+  missing tag (backoff 15 s, 30 s, 60 s, ... up to 10 min). Thus 600 messages made about 1,500
+  rate-limit refusals and arrived in waves. The client should pace its sends to 5/s and retry a
+  rate-limit refusal after about 1 s. Each refusal also shows a "Message not sent" notice (about 130
+  for each machine in the burst test).
+- **Each message uses two slots.** The automatic delivery receipt uses a slot in the recipient's half.
+  In a balanced conversation, a pad of N slots per direction carries about N/2 messages each way.
+- **An envelope whose server reply was lost is retried until it expires (30 days).** If the client
+  disconnects after the server queued an envelope but before the reply arrived, every retry gets
+  NO_TAG, because the server already used the tag. A text is removed when its delivery receipt
+  arrives. Receipts and profile updates have no receipt, so they stay in the outbox. In the test,
+  9 such envelopes were refused at each login. Possible fix: the server answers OK for a tag that it
+  already queued or delivered.
+- **Client cost.** Unlocking uses 260 MB for about 1 s (Argon2id). After that, memory is about
+  12 MB. CPU is about 5% of one core at 1 message/s. Encrypting and storing one message takes 26 ms
+  (11 fdatasyncs). Importing a pad runs at about 90 MB/s, so 128 GB takes about 25 min.
 
 ## Run
 

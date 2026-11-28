@@ -97,10 +97,15 @@ endif()
 # Test tool only. Real pads come from the user's dedicated hardware.
 add_executable(dcypher-mkpad tools/mkpad.cpp)
 target_link_libraries(dcypher-mkpad PRIVATE dcypher_core)
+add_executable(dcypher-padcheck tools/padcheck.cpp)
+target_link_libraries(dcypher-padcheck PRIVATE dcypher_core)
+# Headless client for multi-machine tests.
+add_executable(dcypher-bot tools/bot.cpp)
+target_link_libraries(dcypher-bot PRIVATE dcypher_app)
 
 enable_testing()
 add_executable(dcypher-tests tests/main.cpp tests/test_core.cpp tests/test_engine.cpp tests/test_net.cpp
                server/server.cpp)
-target_include_directories(dcypher-tests PRIVATE server)
+target_include_directories(dcypher-tests PRIVATE server tools)
 target_link_libraries(dcypher-tests PRIVATE dcypher_app)
 add_test(NAME all COMMAND dcypher-tests)

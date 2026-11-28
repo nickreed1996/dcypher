@@ -1,5 +1,6 @@
 // Tests for the pad format, the payload codec, the vault and the pad store.
 #include "helpers.h"
+#include "prng.h"
 
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -590,4 +591,29 @@ TEST(tpm_sealer_with_software_tpm) {
     Vault v2(*s2, d);
     v2.open();  // no master key in this TPM: a new one is made
     CHECK_THROWS(v2.load_table(pad));
+}
+
+// The basic test-pad generator must give exactly the ChaCha20 keystream, also
+// when it is read in odd-sized pieces across block edges.
+TEST(prng_is_the_chacha20_keystream) {
+    uint8_t seed[32];
+    for (int i = 0; i < 32; i++) seed[i] = uint8_t(i * 7 + 1);
+    const size_t n = (1u << 20) + 77;
+    Bytes want(n), got(n);
+    uint8_t nonce[crypto_stream_chacha20_NONCEBYTES] = {};
+    crypto_stream_chacha20(want.data(), n, nonce, seed);
+    ChaChaPrng g(seed);
+    size_t off = 0, step = 1;
+    while (off < n) {
+        size_t take = std::min(step, n - off);
+        g.fill(got.data() + off, take);
+        off += take;
+        step = step * 3 % 1000 + 1;
+    }
+    CHECK(want == got);
+    seed[31] ^= 1;  // a one-bit change in the seed gives a different stream
+    ChaChaPrng h(seed);
+    Bytes other(64);
+    h.fill(other.data(), 64);
+    CHECK(memcmp(other.data(), want.data(), 64) != 0);
 }
