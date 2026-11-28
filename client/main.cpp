@@ -3,7 +3,7 @@
 // This file has screens and input only. All cryptography is in the core
 // (spec Section 3.1). Text from contacts is shown as plain text: control
 // characters are removed, and nothing is interpreted (Section 6.1).
-#include "relay_client.h"
+#include "session.h"
 
 #include <fcntl.h>
 #include <poll.h>
@@ -178,66 +178,44 @@ private:
 };
 
 void App::unlock() {
-    make_dir(opt_.profile);
-    std::string mode_path = opt_.profile + "/mode";
-    if (file_exists(mode_path)) {
-        Bytes b = read_file(mode_path);
-        mode_.assign(b.begin(), b.end());
-    } else {
-        mode_ = (opt_.companion || opt_.no_tpm) ? "pass" : opt_.app_lock ? "tpm+pass" : "tpm";
-        if (mode_ != "pass" && !tpm_supported()) throw Error("This build has no TPM support. Use --no-tpm.");
-        if (mode_ != "tpm") {
-            std::string a = read_secret("New passphrase: ", opt_.passphrase_fd);
+    ProfileConfig pc{opt_.profile, opt_.tcti, opt_.nv_base};
+    Role role = profile_role(opt_.profile, opt_.companion ? Role::Companion : Role::Desktop);
+    opt_.companion = role == Role::Companion;
+    auto mode = profile_mode(opt_.profile);
+    if (!mode) {
+        KeyMode m = (opt_.companion || opt_.no_tpm) ? KeyMode::Pass : opt_.app_lock ? KeyMode::TpmPass : KeyMode::Tpm;
+        std::string a;
+        if (needs_passphrase(m)) {
+            a = read_secret("New passphrase: ", opt_.passphrase_fd);
             std::string b = opt_.passphrase_fd >= 0 ? a : read_secret("Passphrase again: ", -1);
-            if (a != b || a.size() < 8) throw Error("The passphrases must be the same and 8 characters or more.");
-            SecureBuf key = derive_passphrase_key(opt_.profile, a, opt_.companion ? PwParams::companion() : PwParams::desktop());
-            sodium_memzero(a.data(), a.size());
-            sodium_memzero(b.data(), b.size());
-            sealer_ = mode_ == "pass" ? make_passphrase_sealer(opt_.profile, std::move(key))
-                                      : make_tpm_sealer(opt_.tcti, std::move(key), opt_.nv_base);
-        } else {
-            sealer_ = make_tpm_sealer(opt_.tcti, SecureBuf(), opt_.nv_base);
+            bool same = a == b;
+            sodium_memzero(&b[0], b.size());
+            if (!same) {
+                sodium_memzero(&a[0], a.size());
+                throw Error("The passphrases must be the same.");
+            }
         }
-        m_ = std::make_unique<Messenger>(opt_.profile, *sealer_, nullptr, opt_.companion);
-        write_file_atomic(mode_path, reinterpret_cast<const uint8_t*>(mode_.data()), mode_.size());
-        m_.reset();
+        sealer_ = create_profile(pc, m, role, a);
+        mode_ = key_mode_name(m);
+        return;
     }
-    if (!sealer_) {
-        SecureBuf key;
-        if (mode_ != "tpm") {
-            std::string a = read_secret("Passphrase: ", opt_.passphrase_fd);
-            key = derive_passphrase_key(opt_.profile, a, opt_.companion ? PwParams::companion() : PwParams::desktop());
-            sodium_memzero(a.data(), a.size());
-        }
-        sealer_ = mode_ == "pass" ? make_passphrase_sealer(opt_.profile, std::move(key))
-                                  : make_tpm_sealer(opt_.tcti, std::move(key), opt_.nv_base);
-    }
+    mode_ = key_mode_name(*mode);
+    std::string a;
+    if (needs_passphrase(*mode)) a = read_secret("Passphrase: ", opt_.passphrase_fd);
+    sealer_ = open_sealer(pc, *mode, role, a);
 }
 
 void App::start_net() {
-    if (!opt_.server.empty()) m_->set_setting("server", opt_.server);
-    if (!opt_.pin.empty()) m_->set_setting("server_pin", opt_.pin);
-    if (!opt_.socks.empty()) m_->set_setting("socks", opt_.socks == "off" ? "" : opt_.socks);
-    std::string server = m_->setting("server");
-    if (server.empty()) {
+    ServerSettings s = server_settings(*m_);
+    if (!opt_.server.empty()) s.server = opt_.server;
+    if (!opt_.pin.empty()) s.pin = opt_.pin;
+    if (!opt_.socks.empty()) s.socks = opt_.socks == "off" ? "" : opt_.socks;
+    store_server_settings(*m_, s);
+    net_ = make_relay_client(*m_);
+    if (!net_) {
         printf("No server is set. Start again with --server HOST:PORT --pin KEY_PIN.\n");
         return;
     }
-    auto split = [](const std::string& s, std::string* host, uint16_t* port) {
-        size_t c = s.rfind(':');
-        if (c == std::string::npos) throw Error("use HOST:PORT");
-        *host = s.substr(0, c);
-        *port = uint16_t(atoi(s.c_str() + c + 1));
-    };
-    RelayClient::Config cfg;
-    split(server, &cfg.host, &cfg.port);
-    cfg.pin = m_->setting("server_pin");
-    std::string socks = m_->setting("socks");
-    if (!socks.empty()) split(socks, &cfg.socks_host, &cfg.socks_port);
-    cfg.account = m_->account_id();
-    cfg.token = m_->auth_token();
-    cfg.registered = m_->registered();
-    net_ = std::make_unique<RelayClient>(cfg);
 
     // The callbacks run on the network thread. They take the lock, call the
     // engine, and show the results.
@@ -266,7 +244,7 @@ void App::start_net() {
         });
     };
     net_->on_delivery = [=](const uint8_t* d) { locked([&] { m_->on_delivery(d); }); };
-    net_->on_send_result = [=](uint64_t r, int s) { locked([&] { m_->on_send_result(r, s); }); };
+    net_->on_send_result = [=](uint64_t r, int st) { locked([&] { m_->on_send_result(r, st); }); };
     net_->on_error = [=](const std::string& e) {
         locked([&] {
             if (e != net_error_) printf("! Network: %s\n", e.c_str());
@@ -494,7 +472,7 @@ void App::command(const std::string& line) {
         fflush(stdout);
         if (read_line() == "PANIC") {
             m_->panic_wipe();
-            remove_file_zeroed(opt_.profile + "/mode");
+            remove_profile_files(opt_.profile);
             printf("Done.\n");
             fflush(stdout);
             _exit(0);

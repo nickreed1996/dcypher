@@ -54,8 +54,45 @@ target_link_libraries(dcypher_net PUBLIC dcypher_core OpenSSL::SSL OpenSSL::Cryp
 add_executable(dcypher-server server/main.cpp server/server.cpp)
 target_link_libraries(dcypher-server PRIVATE dcypher_net)
 
+add_library(dcypher_app STATIC app/session.cpp)
+target_include_directories(dcypher_app PUBLIC app)
+target_link_libraries(dcypher_app PUBLIC dcypher_net)
+
 add_executable(dcypher client/main.cpp)
-target_link_libraries(dcypher PRIVATE dcypher_net)
+target_link_libraries(dcypher PRIVATE dcypher_app)
+
+# Desktop GUI (spec Section 9). Built only when Qt 6 is found.
+option(DCYPHER_GUI "Build the Qt 6 desktop GUI" ON)
+if(DCYPHER_GUI)
+  find_package(Qt6 6.2 COMPONENTS Widgets Test QUIET)
+  if(Qt6_FOUND)
+    message(STATUS "Desktop GUI: ON (Qt ${Qt6_VERSION})")
+    set(CMAKE_AUTOMOC ON)
+    add_library(dcypher_gui STATIC
+      gui/common.cpp gui/engine_host.cpp gui/unlock_dialog.cpp gui/main_window.cpp
+      gui/conversation_view.cpp gui/import_dialog.cpp gui/settings_dialog.cpp gui/clipboard_guard.cpp)
+    target_include_directories(dcypher_gui PUBLIC gui)
+    target_link_libraries(dcypher_gui PUBLIC dcypher_app Qt6::Widgets)
+    # Qt headers are not clean with -Wconversion and -Wshadow.
+    target_compile_options(dcypher_gui PUBLIC -Wno-conversion -Wno-shadow)
+    # The engine uses the names "slots" and "emit".
+    target_compile_definitions(dcypher_gui PUBLIC QT_NO_KEYWORDS)
+
+    add_executable(dcypher-gui gui/main.cpp)
+    target_link_libraries(dcypher-gui PRIVATE dcypher_gui)
+
+    # GUI smoke test: two clients and a relay server in one process.
+    add_executable(dcypher-gui-smoke gui/smoke_test.cpp server/server.cpp)
+    target_include_directories(dcypher-gui-smoke PRIVATE server)
+    target_link_libraries(dcypher-gui-smoke PRIVATE dcypher_gui Qt6::Test)
+    add_dependencies(dcypher-gui-smoke dcypher-mkpad)
+    add_test(NAME gui-smoke COMMAND dcypher-gui-smoke)
+    set_tests_properties(gui-smoke PROPERTIES ENVIRONMENT QT_QPA_PLATFORM=offscreen)
+    set(CMAKE_AUTOMOC OFF)
+  else()
+    message(WARNING "Desktop GUI: OFF (Qt 6 Widgets not found; install qt6-base-dev)")
+  endif()
+endif()
 
 # Test tool only. Real pads come from the user's dedicated hardware.
 add_executable(dcypher-mkpad tools/mkpad.cpp)
@@ -65,5 +102,5 @@ enable_testing()
 add_executable(dcypher-tests tests/main.cpp tests/test_core.cpp tests/test_engine.cpp tests/test_net.cpp
                server/server.cpp)
 target_include_directories(dcypher-tests PRIVATE server)
-target_link_libraries(dcypher-tests PRIVATE dcypher_net)
+target_link_libraries(dcypher-tests PRIVATE dcypher_app)
 add_test(NAME all COMMAND dcypher-tests)

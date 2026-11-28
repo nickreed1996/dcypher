@@ -13,10 +13,13 @@ the source code refer to that spec.
 |---|---|---|
 | Core engine (C++17, libsodium): pad format, binding, XOR + Poly1305, receive window, database | `core/` | library |
 | TLS 1.3 + WebSocket transport, relay client | `net/` | library |
+| Profile and session setup shared by both clients | `app/` | library |
 | Relay server | `server/` | `dcypher-server` |
+| Desktop GUI (Qt 6 Widgets, Section 9) | `gui/` | `dcypher-gui` |
 | Terminal client for the desktop and the companion | `client/` | `dcypher` |
 | Test pad writer (not a pad generator) | `tools/` | `dcypher-mkpad` |
 | Tests (Section 10.1) | `tests/` | `dcypher-tests` |
+| GUI smoke test | `gui/smoke_test.cpp` | `dcypher-gui-smoke` |
 
 `proto/payload.proto` is the reference for the inner payload. `net/proto.h` defines the
 client-server frames. `core/pad_format.h` defines the byte layout of the pad media header.
@@ -24,22 +27,30 @@ client-server frames. `core/pad_format.h` defines the byte layout of the pad med
 ## Build
 
 ```sh
-sudo apt install build-essential cmake ninja-build libsodium-dev libsqlcipher-dev libssl-dev libtss2-dev
+sudo apt install build-essential cmake ninja-build libsodium-dev libsqlcipher-dev libssl-dev libtss2-dev \
+                 qt6-base-dev libgl-dev swtpm swtpm-tools
 cmake -S . -B build -G Ninja
 ninja -C build
 ```
 
 If tpm2-tss is not found, the build has no TPM sealer and CMake prints a warning. That build is
-correct only for the companion device.
+correct only for the companion device. If Qt 6 is not found, the build has no GUI (`dcypher-gui`) and
+CMake prints a warning.
 
 ## Test
 
 ```sh
-build/dcypher-tests                # all 51 tests, about 1 minute
+build/dcypher-tests                # all 52 tests, about 1 minute
 build/dcypher-tests tamper         # tests whose name contains "tamper"
 build/dcypher-tests "" 0/4         # shard 0 of 4, to run shards in parallel
 DCYPHER_TEST_SWTPM=/usr/bin/swtpm build/dcypher-tests tpm   # TPM sealer with a software TPM
+QT_QPA_PLATFORM=offscreen build/dcypher-gui-smoke [DIR]     # the GUI end to end; DIR gets screenshots
 ```
+
+The GUI smoke test runs a relay server and two GUI clients in one process. It makes a profile in
+the setup dialog, tries a wrong passphrase, imports pads through the import dialog (with the check
+code confirmation), sends messages with the keyboard, and checks delivery, plain-text display, the
+byte counter and the "Insert pad media" state.
 
 The tests skip the flush-to-disk calls (fsync) so that the run time does not depend on the disk.
 They stop processes; they do not cut the power. `DCYPHER_TEST_FSYNC=1` keeps the calls.
@@ -66,7 +77,21 @@ dcypher-server --gen-cert relay.example.org --cert cert.pem --key key.pem   # pr
 dcypher-server --cert cert.pem --key key.pem --db relay.db --port 8443
 ```
 
-Desktop client. The first start makes the account and stores the server and the pin:
+Desktop GUI. The first start shows a setup dialog: device role, key storage (TPM, TPM and a
+passphrase, or a passphrase only), and the server and pin. Later starts ask for the passphrase, if
+the profile has one:
+
+```sh
+dcypher-gui                         # profile in ~/.dcypher
+dcypher-gui --profile DIR --tcti device:/dev/tpmrm0
+```
+
+Use **+** (Ctrl+N) to import a pad. The import dialog shows the 6-word check code and imports only
+after you confirm that it matches. Settings (Ctrl+,) has the display name, the account ID, read
+receipts, the default timer, the idle lock, the server, Destroy pad and the panic wipe. Help >
+Keyboard shortcuts lists all keys.
+
+Terminal client. The first start makes the account and stores the server and the pin:
 
 ```sh
 dcypher --profile ~/.dcypher --server relay.example.org:8443 --pin <64 hex characters>
@@ -93,7 +118,9 @@ These are the decisions in this implementation. Each one is in one place and can
 
 | Topic | Decision | Reason |
 |---|---|---|
-| Language split (10.2) | Core, transport and server in C++17. **No graphical UI yet**: the client is a terminal program. | The Qt or Avalonia decision is open. The engine (`Messenger`) has no UI code, so a GUI is a new front end on the same class. |
+| Language split (10.2) | Core, transport, server and GUI in C++17. GUI in Qt 6 Widgets. | Qt links the engine directly with no extra layer or runtime, and has mature keyboard and AT-SPI screen-reader support on Linux. The engine (`Messenger`) has no UI code; the GUI and the terminal client are two front ends on it. |
+| Device role | Stored in the profile (`role` file) when the profile is made. | Before, the role came only from the `--companion` start option, so a companion profile could be opened as a desktop by mistake. |
+| Server queue full | The server keeps the address tag and answers "queue full". | The sender retries the same ciphertext later. If the server deleted the tag, every retry would fail and the message would be lost. |
 | Desktop-companion link (10.2) | Through the relay server. | It needs no extra network setup. A WireGuard link to a self-hosted relay also works with no code change. |
 | Media header byte layout (4.2) | See `core/pad_format.h`. Adds a 1-byte state field (raw / bound). | The spec lists the fields but not the offsets. The generator must write state 0. |
 | 6-word check code (5.2) | First 66 bits of the pad hash, 11 bits for each word, BIP-0039 English list. | The spec does not name a word list. The generator must use the same list. |
@@ -106,16 +133,19 @@ These are the decisions in this implementation. Each one is in one place and can
 
 ## Not done, or different from the spec
 
-- **Graphical UI (Section 9).** The terminal client has the functions (contact list with pad
-  status, byte counter, "Insert pad media", pad remaining, timer, retry with the same ciphertext,
-  import with check code and progress, settings, Destroy pad, panic wipe). It has no window, no
-  dialogs, and no screen-reader work. Shift+Enter is not available in a line terminal: end a line
-  with `\` to add a new line.
+- **Accessibility (Section 9 rule 5).** The GUI has keyboard control for all functions, accessible
+  names on all controls, and status in text as well as color. It was not tested with a screen
+  reader (Orca), and there is no WCAG 2.2 AA audit.
+- **Terminal client.** Shift+Enter is not available in a line terminal: end a line with `\` to add
+  a new line.
+- **Plaintext in GUI memory.** Message text in the GUI is in Qt strings in normal memory (see
+  Memory below). Passphrase fields are cleared after use, but Qt can keep copies.
 - **Database rollback.** If the user restores an old copy of the profile (against the "no backups"
   rule), the client skips each send slot that is already zero on the media, so no pad byte is used
   again. The receive window of that pad is not repaired: exchange a new pad. The profile directory
   has a `CACHEDIR.TAG` file so that backup tools that follow that convention skip it.
-- **Clipboard (8.2).** The terminal client has no copy function, so there is nothing to clear.
+- **Clipboard (8.2).** The GUI clears text that it put on the clipboard (and the X11 primary
+  selection) after 60 seconds, and at lock and quit. The terminal client has no copy function.
 - **Certificate pin (6.3).** The pin is a start option that is stored in the encrypted profile. It
   is not compiled into the program, because the server is self-hosted.
 - **LUKS and swap (8.2).** These are system settings. The client does not check them.
