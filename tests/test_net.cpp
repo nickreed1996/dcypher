@@ -439,6 +439,55 @@ TEST(net_server_rules) {
     CHECK(st.i64(0) == 0);
 }
 
+// A full queue must not use up the address tag: the sender retries the same
+// ciphertext and it is delivered when the recipient has fetched its queue.
+TEST(net_full_queue_keeps_the_tag) {
+    NetServer server;
+    server.stop();
+    server.cfg.max_queue = 1;
+    server.start();
+    Raw a(server);
+    Id16 idb, tag1 = random_id(), tag2 = random_id();
+    uint8_t token_b[32];
+    {
+        Raw b(server);
+        CHECK(a.open() && b.open());
+        idb = b.login_new(8, token_b);
+        b.send(tags_frame(op::SYNC_TAGS, {tag1, tag2}));
+        usleep(100000);
+    }  // b is offline
+    usleep(100000);
+    a.send(send_frame(1, idb, tag1));
+    Bytes r = a.recv();
+    CHECK(r.size() == 10 && r[9] == SEND_OK);
+    Bytes msg2 = send_frame(2, idb, tag2);
+    a.send(msg2);
+    r = a.recv();
+    CHECK(r.size() == 10 && r[9] == SEND_QUEUE_FULL);
+    a.send(msg2);  // the retry finds the tag again
+    r = a.recv();
+    CHECK(r.size() == 10 && r[9] == SEND_QUEUE_FULL);
+
+    Raw b(server);
+    CHECK(b.open());
+    Bytes login(1 + 48);
+    login[0] = op::LOGIN;
+    memcpy(login.data() + 1, idb.data(), 16);
+    memcpy(login.data() + 17, token_b, 32);
+    b.send(login);
+    CHECK(b.recv() == Bytes{op::LOGIN_OK});
+    Bytes d = b.recv();
+    CHECK(d.size() == 1 + DELIVERY_SIZE && d[0] == op::DELIVER && memcmp(d.data() + 1, tag1.data(), 16) == 0);
+    b.send(tags_frame(op::ACK, {tag1}));
+    usleep(100000);
+
+    a.send(msg2);
+    r = a.recv();
+    CHECK(r.size() == 10 && r[9] == SEND_OK);
+    d = b.recv();
+    CHECK(d.size() == 1 + DELIVERY_SIZE && memcmp(d.data() + 1, msg2.data() + 25, DELIVERY_SIZE) == 0);
+}
+
 TEST(net_queue_expires_after_30_days) {
     NetServer server;
     Id16 idb, tag = random_id();

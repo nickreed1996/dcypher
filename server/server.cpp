@@ -233,17 +233,25 @@ bool RelayServer::handle(Conn& c, const Bytes& m) {
         const uint8_t* tag = recipient + 16;
         Txn t(db_);
         // Deliver only if the address tag is in the recipient's pending set,
-        // then delete the tag: a replay fails (Section 7.4).
-        db_.q("DELETE FROM tags WHERE account = ? AND tag = ?").bind(recipient, 16).bind(tag, 16).run();
-        if (db_.changes() == 0) {
+        // then delete the tag: a replay fails (Section 7.4). If the queue is
+        // full, keep the tag, so that the sender can retry the same
+        // ciphertext when the recipient has fetched its queue.
+        bool pending;
+        {
+            auto st = db_.q("SELECT 1 FROM tags WHERE account = ? AND tag = ?");
+            st.bind(recipient, 16).bind(tag, 16);
+            pending = st.step();
+        }
+        if (!pending) {
             res[8] = SEND_NO_TAG;
         } else {
             auto cnt = db_.q("SELECT count(*) FROM queue WHERE account = ?");
             cnt.bind(recipient, 16);
             cnt.step();
             if (uint64_t(cnt.i64(0)) >= cfg_.max_queue) {
-                res[8] = SEND_QUEUE_FULL;  // the tag stays deleted: the slot is lost for this pad
+                res[8] = SEND_QUEUE_FULL;
             } else {
+                db_.q("DELETE FROM tags WHERE account = ? AND tag = ?").bind(recipient, 16).bind(tag, 16).run();
                 db_.q("INSERT OR IGNORE INTO queue(account, tag, body, expire_day) VALUES(?, ?, ?, ?)")
                     .bind(recipient, 16).bind(tag, 16).bind(tag, DELIVERY_SIZE).bind(today() + cfg_.queue_days).run();
                 res[8] = SEND_OK;
