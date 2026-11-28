@@ -1,0 +1,28 @@
+// Inner payload (spec Section 6.1). The client encodes and decodes this
+// message with a small strict codec in core/payload.cpp; this file is the
+// reference for the encoding.
+//
+// Padding (Section 4.4 step 1): the 4,096-byte plaintext is
+//   length (2 bytes, big-endian) | encoded Payload | zero bytes
+syntax = "proto3";
+package dcypher;
+
+enum Type {
+  TYPE_UNSPECIFIED = 0;  // not valid on the wire
+  TEXT = 1;
+  DELIVERY_RECEIPT = 2;
+  READ_RECEIPT = 3;
+  TIMER_UPDATE = 4;
+  PROFILE_UPDATE = 5;
+  RELAY = 6;             // desktop-companion pad only
+}
+
+message Payload {
+  Type type = 1;
+  bytes message_id = 2;      // 16 bytes. For a receipt: the ID of the message it refers to
+  uint64 sent_at = 3;        // sender clock, ms; display only
+  string body = 4;           // UTF-8, 4,000 bytes maximum
+  uint32 expire_seconds = 5; // disappearing-message timer; 0 = off
+  bytes contact_id = 6;      // RELAY only: local contact ID on the desktop (16 bytes)
+  Type relay_type = 7;       // RELAY only: the type of the relayed payload (not RELAY)
+}
